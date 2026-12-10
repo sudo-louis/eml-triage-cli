@@ -6,6 +6,8 @@ estático y triaje inicial seguro de archivos de correo electrónico (.eml).
 
 from __future__ import annotations
 
+__version__ = "0.2.0"
+
 import argparse
 import base64
 import hashlib
@@ -845,7 +847,7 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
 def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     lines: list[str] = []
     lines.append("=" * 78)
-    lines.append("REPORTE DE ANÁLISIS ESTÁTICO Y TRIAJE DE CORREO (.EML)")
+    lines.append(f"REPORTE DE ANÁLISIS ESTÁTICO Y TRIAJE DE CORREO (.EML) [v{__version__}]")
     lines.append("=" * 78)
     lines.append(f"Archivo origen : {analysis.source_file}")
     lines.append(f"Tamaño .eml    : {analysis.eml_size_bytes} bytes")
@@ -1047,7 +1049,8 @@ def render_vista_html(analysis: EmailAnalysis, defang: bool = True) -> str:
   <div class="box">
     <h1>Vista Offline de Correo: {subj}</h1>
     <p><strong>Archivo:</strong> {html.escape(analysis.source_file)}<br>
-    <strong>SHA256 (.eml):</strong> <code>{html.escape(analysis.eml_sha256)}</code></p>
+    <strong>SHA256 (.eml):</strong> <code>{html.escape(analysis.eml_sha256)}</code><br>
+    <strong>Herramienta:</strong> eml-triage v{html.escape(__version__)}</p>
   </div>
 
   <div class="box">
@@ -1123,7 +1126,6 @@ def package_outputs(
     no_archive: bool,
 ) -> Path:
     stem = f"{Path(analysis.source_file).stem}_{analysis.eml_sha256[:10]}"
-    # Siempre se crea una subcarpeta dedicada por muestra analizada
     sub_dir = output_dir.expanduser() / stem
     sub_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1196,6 +1198,25 @@ def format_headers_payload(analysis: EmailAnalysis, defang: bool) -> dict[str, A
 
 
 def build_parser() -> argparse.ArgumentParser:
+    intro_description = (
+        "Herramienta CLI de análisis estático y triaje inicial seguro para archivos de correo (.eml).\n"
+        "Extrae cabeceras, saltos Received, resultados SPF/DKIM/DMARC, IOCs, adjuntos y alertas HTML sin ejecutar código.\n"
+        "Genera reportes en texto plano y vistas HTML neutralizadas listos para inspección offline en entornos Linux."
+    )
+    options_epilog = (
+        "Opciones principales:\n"
+        "  -o, --output DIR       Directorio base de salida; cada muestra crea su subcarpeta (por defecto: ./output)\n"
+        "  --format {tar.gz,zip}  Formato de compresión en modo triage (por defecto: tar.gz)\n"
+        "  --no-archive           Guarda reporte_analisis.txt y vista_correo.html sin comprimir\n"
+        "  --defang / --no-defang Activa o desactiva la neutralización de IOCs (activo por defecto)\n"
+        "  --json                 Emite salida estructurada en JSON por stdout\n"
+        "  -V, --version          Muestra la versión de la herramienta\n\n"
+        "Ejemplos:\n"
+        "  eml-triage triage correo.eml -o ./resultados\n"
+        "  eml-triage iocs ./muestras/ --json\n"
+        "  eml-triage headers correo.eml --no-defang"
+    )
+
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "targets",
@@ -1240,23 +1261,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="eml-triage",
-        description="Triaje estático y seguro de archivos .eml (solo librería estándar).",
+        description=intro_description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=options_epilog,
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Muestra la versión de la herramienta",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser(
         "triage",
         parents=[common],
+        description=intro_description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=options_epilog,
         help="Análisis completo + empaquetado de reporte_analisis.txt y vista_correo.html",
     )
     subparsers.add_parser(
         "iocs",
         parents=[common],
+        description=intro_description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=options_epilog,
         help="Extracción rápida de IPs, dominios, URLs y hashes",
     )
     subparsers.add_parser(
         "headers",
         parents=[common],
+        description=intro_description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=options_epilog,
         help="Resumen de cabeceras, recorrido Received y autenticación (SPF/DKIM/DMARC)",
     )
     return parser
