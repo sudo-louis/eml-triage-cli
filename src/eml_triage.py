@@ -160,7 +160,9 @@ class SafeHtmlAnalyzer(HTMLParser):
                 self.event_handlers.append(f"<{tag_l} {attr_name}>")
             if attr_name in {"href", "src", "action", "formaction", "data"}:
                 low_val = re.sub(r"\s+", "", val_clean).lower()
-                if low_val.startswith(("javascript:", "vbscript:", "data:text/html", "data:application/")):
+                if low_val.startswith(
+                    ("javascript:", "vbscript:", "data:text/html", "data:application/")
+                ):
                     self.dangerous_schemes.append(f"{attr_name}={val_clean[:120]}")
 
     def handle_data(self, data: str) -> None:
@@ -184,7 +186,10 @@ class SafeHtmlAnalyzer(HTMLParser):
             text_domains = extract_domains_from_text(text)
             mismatch = False
             if host and text_domains:
-                if not any(host == td or host.endswith(f".{td}") or td.endswith(f".{host}") for td in text_domains):
+                if not any(
+                    host == td or host.endswith(f".{td}") or td.endswith(f".{host}")
+                    for td in text_domains
+                ):
                     mismatch = True
 
             if href:
@@ -226,7 +231,7 @@ def defang_value(value: str, enabled: bool = True) -> str:
 def defang_text_block(text: str, enabled: bool = True) -> str:
     if not enabled or not text:
         return text
-    # Defang URLs primero
+
     def _repl_url(m: re.Match[str]) -> str:
         u = m.group(0)
         u = re.sub(r"(?i)^https://", "hxxps://", u)
@@ -234,15 +239,25 @@ def defang_text_block(text: str, enabled: bool = True) -> str:
         return u.replace(".", "[.]")
 
     text = URL_REGEX.sub(_repl_url, text)
-    # Defang IPs
     text = IP_REGEX.sub(lambda m: m.group(0).replace(".", "[.]"), text)
-    # Defang correos simples
     text = re.sub(
         r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b",
         lambda m: f"{m.group(1)}[@]{m.group(2).replace('.', '[.]')}",
         text,
     )
     return text
+
+
+def defang_html_text_nodes(sanitized_html: str, enabled: bool = True) -> str:
+    """Aplica defanging únicamente al texto visible fuera de etiquetas/atributos HTML."""
+    if not enabled or not sanitized_html:
+        return sanitized_html
+
+    parts = re.split(r"(<[^>]+>)", sanitized_html)
+    for idx, token in enumerate(parts):
+        if token and not token.startswith("<"):
+            parts[idx] = defang_text_block(token, enabled=True)
+    return "".join(parts)
 
 
 def compute_hashes(data: bytes) -> tuple[str, str]:
@@ -283,11 +298,14 @@ def parse_received_hops(received_headers: list[str]) -> tuple[list[ReceivedHop],
     ordered_ips: list[str] = []
     seen_ips: set[str] = set()
 
-    # En los correos, Received se antepone arriba; invertir da un orden más natural de origen a destino
     for idx, raw in enumerate(reversed(received_headers), start=1):
         compact = " ".join(raw.split())
-        from_m = re.search(r"\bfrom\s+(.+?)(?=\s+by\b|\s+with\b|\s+id\b|;|$)", compact, re.IGNORECASE)
-        by_m = re.search(r"\bby\s+(.+?)(?=\s+with\b|\s+id\b|\s+for\b|;|$)", compact, re.IGNORECASE)
+        from_m = re.search(
+            r"\bfrom\s+(.+?)(?=\s+by\b|\s+with\b|\s+id\b|;|$)", compact, re.IGNORECASE
+        )
+        by_m = re.search(
+            r"\bby\s+(.+?)(?=\s+with\b|\s+id\b|\s+for\b|;|$)", compact, re.IGNORECASE
+        )
         ts_m = re.search(r";\s*(.+)$", compact)
 
         from_host = from_m.group(1).strip() if from_m else ""
@@ -332,18 +350,22 @@ def analyze_attachment_risks(filename: str, content_type: str, data: bytes) -> l
     if ext in RISKY_EXTENSIONS:
         risks.append(f"Extensión de riesgo detectada ({ext})")
 
-    # Detección de doble extensión (ej. factura.pdf.exe o documento.docx.js)
     suffixes = [s.lower() for s in p.suffixes]
     if len(suffixes) >= 2 and suffixes[-1] in DOUBLE_EXT_SECOND_STAGE:
         risks.append(f"Posible doble extensión peligrosa ({''.join(suffixes[-2:])})")
 
     guessed_type, _ = mimetypes.guess_type(lower_name)
-    if guessed_type and ctype not in {"application/octet-stream", guessed_type.lower()}:
-        # Evitar falsos positivos comunes entre text/plain y csv/log
+    is_xml_pair = lower_name.endswith(".xml") and ctype in {"text/xml", "application/xml"}
+    if (
+        guessed_type
+        and not is_xml_pair
+        and ctype not in {"application/octet-stream", guessed_type.lower()}
+    ):
         if not (guessed_type.startswith("text/") and ctype == "text/plain"):
-            risks.append(f"Discrepancia MIME/extensión: cabecera '{ctype}' vs esperado '{guessed_type}'")
+            risks.append(
+                f"Discrepancia MIME/extensión: cabecera '{ctype}' vs esperado '{guessed_type}'"
+            )
 
-    # Encabezados mágicos básicos
     if data.startswith(b"MZ"):
         risks.append("Firma binaria PE/MZ (ejecutable Windows)")
     elif data.startswith(b"\x7fELF"):
@@ -374,7 +396,9 @@ def decode_part_payload(part: Any, errors_list: list[str], label: str) -> bytes:
     return b""
 
 
-def bytes_to_text(data: bytes, charset_hint: str | None, errors_list: list[str], label: str) -> str:
+def bytes_to_text(
+    data: bytes, charset_hint: str | None, errors_list: list[str], label: str
+) -> str:
     encodings: list[str] = []
     if charset_hint:
         encodings.append(charset_hint)
@@ -394,16 +418,17 @@ def sanitize_html_for_offline_view(
     raw_html: str,
     cid_data_uris: dict[str, str],
 ) -> str:
-    """
-    Genera un fragmento HTML seguro para inspección offline:
-    - Elimina <script>, <iframe>, <object>, <embed>, <link>, <meta>, <base>, <form>.
-    - Elimina atributos de evento on*.
-    - Reemplaza href/src externos o peligrosos (javascript:, data: no-imagen, http/https)
-      para evitar conexiones de red o ejecución.
-    - Permite únicamente imágenes embebidas cid: ya resueltas a data:image/* seguras.
-    """
-    cleaned = re.sub(r"(?is)<(script|style|iframe|object|embed|form|noscript)\b[^>]*>.*?</\1>", "", raw_html)
-    cleaned = re.sub(r"(?is)<(script|iframe|object|embed|link|meta|base|input|button)\b[^>]*/?>", "", cleaned)
+    """Genera un fragmento HTML seguro para inspección offline sin red ni scripts."""
+    cleaned = re.sub(
+        r"(?is)<(script|style|iframe|object|embed|form|noscript)\b[^>]*>.*?</\1>",
+        "",
+        raw_html,
+    )
+    cleaned = re.sub(
+        r"(?is)<(script|iframe|object|embed|link|meta|base|input|button)\b[^>]*/?>",
+        "",
+        cleaned,
+    )
 
     def _clean_tag(match: re.Match[str]) -> str:
         full_tag = match.group(0)
@@ -424,13 +449,14 @@ def sanitize_html_for_offline_view(
                 first = False
                 continue
             name = (m.group(1) or "").lower()
-            val = m.group(2) if m.group(2) is not None else (
-                m.group(3) if m.group(3) is not None else (m.group(4) or "")
+            val = (
+                m.group(2)
+                if m.group(2) is not None
+                else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
             )
             if name.startswith("on") or name == "style":
                 continue
             if name == "href":
-                # Neutralizar enlaces externos o peligrosos en vista offline
                 safe_attrs.append('href="#blocked-link"')
                 safe_attrs.append('data-blocked-href="true"')
             elif name == "src":
@@ -438,13 +464,16 @@ def sanitize_html_for_offline_view(
                 if v_strip.lower().startswith("cid:"):
                     cid_key = v_strip[4:].strip("<>").lower()
                     if cid_key in cid_data_uris:
-                        safe_attrs.append(f'src="{html.escape(cid_data_uris[cid_key], quote=True)}"')
+                        safe_attrs.append(
+                            f'src="{html.escape(cid_data_uris[cid_key], quote=True)}"'
+                        )
                     else:
                         safe_attrs.append('alt="[CID no encontrado]"')
                 else:
-                    # Bloquear carga remota o data: no verificada
                     safe_attrs.append('data-blocked-src="true"')
-            elif name in {"alt", "title", "width", "height", "border", "cellpadding", "cellspacing", "align"}:
+            elif name in {
+                "alt", "title", "width", "height", "border", "cellpadding", "cellspacing", "align"
+            }:
                 safe_attrs.append(f'{name}="{html.escape(val, quote=True)}"')
 
         attrs_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
@@ -506,10 +535,7 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
     attachments: list[AttachmentInfo] = []
     cid_data_uris: dict[str, str] = {}
 
-    if msg.is_multipart():
-        parts = list(msg.walk())
-    else:
-        parts = [msg]
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
 
     for idx, part in enumerate(parts):
         if part.is_multipart():
@@ -525,9 +551,10 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
 
         is_attachment = disposition == "attachment" or bool(filename)
 
-        # Guardar imágenes inline seguras para vista offline cid:
-        if content_id and ctype in {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}:
-            if len(part_bytes) <= 3 * 1024 * 1024:  # límite 3 MB por imagen inline
+        if content_id and ctype in {
+            "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"
+        }:
+            if len(part_bytes) <= 3 * 1024 * 1024:
                 b64 = base64.b64encode(part_bytes).decode("ascii")
                 cid_data_uris[content_id.lower()] = f"data:{ctype};base64,{b64}"
 
@@ -550,10 +577,8 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
         elif ctype == "text/html":
             html_parts.append(bytes_to_text(part_bytes, charset, errors, f"text/html #{idx}"))
         elif ctype.startswith("message/"):
-            # Correo reenviado o adjunto como mensaje
             text_parts.append(bytes_to_text(part_bytes, charset, errors, f"{ctype} #{idx}"))
         else:
-            # Otra parte no marcada explícitamente como adjunto
             if filename or disposition == "inline":
                 risks = analyze_attachment_risks(filename or f"parte_{idx}", ctype, part_bytes)
                 attachments.append(
@@ -580,7 +605,6 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
         except Exception as exc:
             errors.append(f"Error analizando HTML: {exc}")
 
-    # Recolección de URLs y dominios
     all_urls: list[str] = []
     seen_urls: set[str] = set()
 
@@ -607,16 +631,16 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             seen_domains.add(d_clean)
             all_domains.append(d_clean)
 
-    # Dominios de direcciones en cabeceras clave
-    addr_tuples = getaddresses([h for h in (from_hdr, to_hdr, cc_hdr, reply_to_hdr, return_path_hdr) if h])
+    addr_tuples = getaddresses(
+        [h for h in (from_hdr, to_hdr, cc_hdr, reply_to_hdr, return_path_hdr) if h]
+    )
     from_domains: list[str] = []
     reply_domains: list[str] = []
     return_domains: list[str] = []
 
     for _, addr in addr_tuples:
         if "@" in addr:
-            dom = addr.rsplit("@", 1)[1].lower().strip(".")
-            _add_domain(dom)
+            _add_domain(addr.rsplit("@", 1)[1].lower().strip("."))
 
     for _, addr in getaddresses([from_hdr] if from_hdr else []):
         if "@" in addr:
@@ -644,11 +668,8 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
     for d in extract_domains_from_text(subject_hdr):
         _add_domain(d)
 
-    punycode_domains = [
-        d for d in all_domains if d.startswith("xn--") or ".xn--" in d
-    ]
+    punycode_domains = [d for d in all_domains if d.startswith("xn--") or ".xn--" in d]
 
-    # Hallazgos y heurísticas
     findings: list[Finding] = []
 
     if from_domains and reply_domains and set(from_domains) != set(reply_domains):
@@ -656,7 +677,10 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             Finding(
                 severity="MEDIUM",
                 category="Cabeceras / Suplantación",
-                description=f"Discrepancia de dominio entre From ({', '.join(from_domains)}) y Reply-To ({', '.join(reply_domains)}).",
+                description=(
+                    f"Discrepancia de dominio entre From ({', '.join(from_domains)}) "
+                    f"y Reply-To ({', '.join(reply_domains)})."
+                ),
             )
         )
 
@@ -665,7 +689,10 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             Finding(
                 severity="LOW",
                 category="Cabeceras / Enrutamiento",
-                description=f"Discrepancia entre dominio From ({', '.join(from_domains)}) y Return-Path ({', '.join(return_domains)}).",
+                description=(
+                    f"Discrepancia entre dominio From ({', '.join(from_domains)}) "
+                    f"y Return-Path ({', '.join(return_domains)})."
+                ),
             )
         )
 
@@ -696,7 +723,9 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
                 Finding(
                     severity="HIGH",
                     category="Adjuntos",
-                    description=f"Adjunto '{att.filename}' ({att.sha256[:12]}...): {'; '.join(att.risks)}.",
+                    description=(
+                        f"Adjunto '{att.filename}' ({att.sha256[:12]}...): {'; '.join(att.risks)}."
+                    ),
                 )
             )
 
@@ -714,7 +743,10 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             Finding(
                 severity="MEDIUM",
                 category="HTML / Código activo",
-                description=f"Eventos HTML inline detectados ({len(html_analyzer.event_handlers)}): {', '.join(html_analyzer.event_handlers[:8])}.",
+                description=(
+                    f"Eventos HTML inline detectados ({len(html_analyzer.event_handlers)}): "
+                    f"{', '.join(html_analyzer.event_handlers[:8])}."
+                ),
             )
         )
 
@@ -723,13 +755,20 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             Finding(
                 severity="HIGH",
                 category="HTML / Esquemas peligrosos",
-                description=f"Esquemas URI peligrosos detectados: {', '.join(html_analyzer.dangerous_schemes[:6])}.",
+                description=(
+                    f"Esquemas URI peligrosos detectados: "
+                    f"{', '.join(html_analyzer.dangerous_schemes[:6])}."
+                ),
             )
         )
 
     if html_analyzer.has_forms or html_analyzer.has_password_inputs:
         sev = "HIGH" if html_analyzer.has_password_inputs else "MEDIUM"
-        detail = "incluye campo de contraseña (<input type='password'>)" if html_analyzer.has_password_inputs else "contiene formulario <form>"
+        detail = (
+            "incluye campo de contraseña (<input type='password'>)"
+            if html_analyzer.has_password_inputs
+            else "contiene formulario <form>"
+        )
         findings.append(
             Finding(
                 severity=sev,
@@ -779,7 +818,9 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
         extracted_urls=all_urls,
     )
 
-    sanitized_html = sanitize_html_for_offline_view(combined_html, cid_data_uris) if combined_html else ""
+    sanitized_html = (
+        sanitize_html_for_offline_view(combined_html, cid_data_uris) if combined_html else ""
+    )
 
     return EmailAnalysis(
         source_file=str(eml_path),
@@ -813,7 +854,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     lines.append(f"Defang activo  : {'Sí' if defang else 'No'}")
     lines.append("")
 
-    # Resumen ejecutivo
     lines.append("-" * 78)
     lines.append("1. RESUMEN EJECUTIVO")
     lines.append("-" * 78)
@@ -834,7 +874,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     lines.append(f"IPs en cabeceras Received  : {len(analysis.received_ips)}")
     lines.append("")
 
-    # Hallazgos
     lines.append("-" * 78)
     lines.append("2. HALLAZGOS Y HEURÍSTICAS")
     lines.append("-" * 78)
@@ -846,7 +885,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
         lines.append("No se detectaron alertas heurísticas relevantes.")
     lines.append("")
 
-    # Cabeceras principales
     lines.append("-" * 78)
     lines.append("3. CABECERAS Y AUTENTICACIÓN")
     lines.append("-" * 78)
@@ -865,7 +903,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     )
     lines.append("")
 
-    # Saltos Received e IPs
     lines.append("-" * 78)
     lines.append("4. RECORRIDO RECEIVED E IPS")
     lines.append("-" * 78)
@@ -883,7 +920,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
         )
     lines.append("")
 
-    # Dominios y URLs
     lines.append("-" * 78)
     lines.append("5. DOMINIOS Y URLS")
     lines.append("-" * 78)
@@ -903,7 +939,6 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
         lines.append("URLs: Ninguna")
     lines.append("")
 
-    # Adjuntos
     lines.append("-" * 78)
     lines.append("6. ADJUNTOS")
     lines.append("-" * 78)
@@ -968,12 +1003,13 @@ def render_vista_html(analysis: EmailAnalysis, defang: bool = True) -> str:
         att_rows = '<tr><td colspan="5">No hay adjuntos.</td></tr>\n'
 
     if analysis.sanitized_html_body:
+        safe_html_body = defang_html_text_nodes(analysis.sanitized_html_body, enabled=defang)
         body_section = (
             '<div class="box body-preview">'
             "<h2>Cuerpo HTML neutralizado (inspección offline)</h2>"
             '<p class="notice">Los enlaces y scripts remotos están bloqueados. '
             "Solo se permiten imágenes embebidas locales (<code>cid:</code>) convertidas a <code>data:</code>.</p>"
-            f'<div class="mail-rendered">{analysis.sanitized_html_body}</div>'
+            f'<div class="mail-rendered">{safe_html_body}</div>'
             "</div>"
         )
     else:
@@ -1058,7 +1094,7 @@ def collect_eml_files(targets: list[str]) -> list[Path]:
     seen: set[Path] = set()
 
     for raw_t in targets:
-        p = Path(raw_t)
+        p = Path(raw_t).expanduser()
         if not p.exists():
             print(f"[!] Ruta no encontrada: {raw_t}", file=sys.stderr)
             continue
@@ -1086,8 +1122,10 @@ def package_outputs(
     archive_format: str,
     no_archive: bool,
 ) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{Path(analysis.source_file).stem}_{analysis.eml_sha256[:10]}"
+    # Siempre se crea una subcarpeta dedicada por muestra analizada
+    sub_dir = output_dir.expanduser() / stem
+    sub_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="eml_triage_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1098,20 +1136,18 @@ def package_outputs(
         html_file.write_text(vista_html, encoding="utf-8")
 
         if no_archive:
-            dest_folder = output_dir / stem
-            dest_folder.mkdir(parents=True, exist_ok=True)
-            (dest_folder / "reporte_analisis.txt").write_text(report_txt, encoding="utf-8")
-            (dest_folder / "vista_correo.html").write_text(vista_html, encoding="utf-8")
-            return dest_folder
+            (sub_dir / "reporte_analisis.txt").write_text(report_txt, encoding="utf-8")
+            (sub_dir / "vista_correo.html").write_text(vista_html, encoding="utf-8")
+            return sub_dir
 
         if archive_format == "zip":
-            archive_path = output_dir / f"{stem}.zip"
+            archive_path = sub_dir / f"{stem}.zip"
             with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.write(txt_file, arcname="reporte_analisis.txt")
                 zf.write(html_file, arcname="vista_correo.html")
             return archive_path
 
-        archive_path = output_dir / f"{stem}.tar.gz"
+        archive_path = sub_dir / f"{stem}.tar.gz"
         with tarfile.open(archive_path, "w:gz") as tf:
             tf.add(txt_file, arcname="reporte_analisis.txt")
             tf.add(html_file, arcname="vista_correo.html")
@@ -1170,7 +1206,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         default="./output",
-        help="Directorio de salida para paquetes o reportes (por defecto: ./output)",
+        help="Directorio base de salida; cada muestra crea su subcarpeta (por defecto: ./output)",
     )
     common.add_argument(
         "--format",
@@ -1181,7 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--no-archive",
         action="store_true",
-        help="No comprimir; deja reporte_analisis.txt y vista_correo.html en subcarpeta",
+        help="No comprimir; deja reporte_analisis.txt y vista_correo.html en la subcarpeta",
     )
     common.add_argument(
         "--defang",
@@ -1203,7 +1239,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="eml_triage.py",
+        prog="eml-triage",
         description="Triaje estático y seguro de archivos .eml (solo librería estándar).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1266,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload["package_path"] = str(pkg_path)
                 json_records.append(payload)
             else:
-                print(f"[+] Analizado: {eml_path} -> Paquete: {pkg_path}")
+                print(f"[+] Analizado: {eml_path} -> Salida: {pkg_path}")
 
         elif args.command == "iocs":
             ioc_data = format_iocs_payload(analysis, defang=args.defang)
