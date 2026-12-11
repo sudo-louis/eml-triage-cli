@@ -6,7 +6,7 @@ estático y triaje inicial seguro de archivos de correo electrónico (.eml).
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import argparse
 import base64
@@ -16,6 +16,8 @@ import ipaddress
 import json
 import mimetypes
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -67,15 +69,26 @@ class ReceivedHop:
 
 
 @dataclass
+class ToolInspectionResult:
+    tool: str
+    available: bool
+    returncode: int | None
+    output: str
+
+
+@dataclass
 class AttachmentInfo:
     filename: str
+    safe_filename: str
     content_type: str
     disposition: str
     content_id: str
     size_bytes: int
     sha256: str
     md5: str
+    raw_bytes: bytes = field(repr=False, default=b"")
     risks: list[str] = field(default_factory=list)
+    tool_inspections: list[ToolInspectionResult] = field(default_factory=list)
 
 
 @dataclass
@@ -216,6 +229,12 @@ def is_valid_ipv4_or_v6(candidate: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def sanitize_filename(filename: str, fallback: str) -> str:
+    base = Path(filename or fallback).name
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", base).strip(" .")
+    return cleaned or fallback
 
 
 def defang_value(value: str, enabled: bool = True) -> str:
@@ -378,6 +397,106 @@ def analyze_attachment_risks(filename: str, content_type: str, data: bytes) -> l
     return risks
 
 
+def _run_cli_tool(cmd: list[str], timeout: int = 15, max_chars: int = 2500) -> ToolInspectionResult:
+    tool_name = cmd[0]
+    if shutil.which(tool_name) is None:
+        return ToolInspectionResult(
+            tool=tool_name,
+            available=False,
+            returncode=None,
+            output="No instalada en el sistema",
+        )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        if len(combined) > max_chars:
+            combined = combined[:max_chars] + "\n... [salida truncada]"
+        return ToolInspectionResult(
+            tool=tool_name,
+            available=True,
+            returncode=proc.returncode,
+            output=combined or "(sin salida)",
+        )
+    except subprocess.TimeoutExpired:
+        return ToolInspectionResult(
+            tool=tool_name,
+            available=True,
+            returncode=None,
+            output=f"Tiempo de espera agotado ({timeout}s)",
+        )
+    except Exception as exc:
+        return ToolInspectionResult(
+            tool=tool_name,
+            available=True,
+            returncode=None,
+            output=f"Error al ejecutar {tool_name}: {exc}",
+        )
+
+
+def inspect_attachment_with_kali_tools(
+    filename: str, content_type: str, data: bytes, risks: list[str]
+) -> tuple[list[ToolInspectionResult], list[str]]:
+    """Ejecuta herramientas de inspección disponibles en Kali según extensión/MIME."""
+    results: list[ToolInspectionResult] = []
+    extra_risks: list[str] = []
+
+    lower_name = (filename or "").lower()
+    ext = Path(lower_name).suffix.lower()
+    ctype = (content_type or "").lower().split(";")[0].strip()
+
+    with tempfile.TemporaryDirectory(prefix="eml_att_inspect_") as tmp_dir:
+        sample_path = Path(tmp_dir) / sanitize_filename(filename, "sample.bin")
+        sample_path.write_bytes(data)
+
+        # 1. Identificación de tipo y metadatos general
+        results.append(_run_cli_tool(["file", "-b", str(sample_path)]))
+        results.append(_run_cli_tool(["exiftool", str(sample_path)]))
+
+        # 2. Inspección específica de PDF
+        if ext == ".pdf" or ctype == "application/pdf" or data.startswith(b"%PDF-"):
+            pdfid_res = _run_cli_tool(["pdfid", str(sample_path)])
+            results.append(pdfid_res)
+            results.append(_run_cli_tool(["pdfinfo", str(sample_path)]))
+
+            if pdfid_res.available and pdfid_res.output:
+                suspicious_pdf_tokens = re.findall(
+                    r"(?mi)^\s*(/JS|/JavaScript|/OpenAction|/AA|/Launch|/EmbeddedFile|/RichMedia|/XFA)\s+([1-9]\d*)",
+                    pdfid_res.output,
+                )
+                if suspicious_pdf_tokens:
+                    joined_toks = ", ".join(f"{k}={v}" for k, v in suspicious_pdf_tokens)
+                    extra_risks.append(f"pdfid detectó elementos activos/embebidos: {joined_toks}")
+
+        # 3. Inspección de documentos Office / macros / comprimidos
+        office_or_archive_exts = {
+            ".doc", ".docx", ".docm", ".dotm",
+            ".xls", ".xlsx", ".xlsm", ".xltm", ".xlam",
+            ".ppt", ".pptx", ".pptm", ".potm", ".ppam",
+            ".zip", ".7z", ".rar", ".iso", ".jar",
+        }
+        if ext in office_or_archive_exts:
+            results.append(_run_cli_tool(["unzip", "-l", str(sample_path)]))
+            results.append(_run_cli_tool(["7z", "l", str(sample_path)]))
+            olevba_res = _run_cli_tool(["olevba", str(sample_path)])
+            results.append(olevba_res)
+            if olevba_res.available and re.search(r"(?i)\b(autoopen|document_open|shell|powershell|wscript|createobject)\b", olevba_res.output):
+                extra_risks.append("olevba detectó indicadores de macros o ejecución en documento")
+
+        # 4. Binarios, scripts o archivos con riesgos detectados
+        if risks or ext in RISKY_EXTENSIONS or data.startswith((b"MZ", b"\x7fELF")):
+            results.append(_run_cli_tool(["strings", "-n", "6", str(sample_path)], max_chars=1800))
+            results.append(_run_cli_tool(["binwalk", str(sample_path)], max_chars=1800))
+
+    return results, extra_risks
+
+
 def decode_part_payload(part: Any, errors_list: list[str], label: str) -> bytes:
     try:
         payload = part.get_payload(decode=True)
@@ -536,6 +655,21 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
     html_parts: list[str] = []
     attachments: list[AttachmentInfo] = []
     cid_data_uris: dict[str, str] = {}
+    used_safe_names: set[str] = set()
+
+    def _unique_safe_name(raw_name: str, fallback: str) -> str:
+        base = sanitize_filename(raw_name, fallback)
+        if base.lower() not in used_safe_names:
+            used_safe_names.add(base.lower())
+            return base
+        p = Path(base)
+        idx_c = 1
+        while True:
+            cand = f"{p.stem}_{idx_c}{p.suffix}"
+            if cand.lower() not in used_safe_names:
+                used_safe_names.add(cand.lower())
+                return cand
+            idx_c += 1
 
     parts = list(msg.walk()) if msg.is_multipart() else [msg]
 
@@ -561,17 +695,26 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
                 cid_data_uris[content_id.lower()] = f"data:{ctype};base64,{b64}"
 
         if is_attachment:
-            risks = analyze_attachment_risks(filename, ctype, part_bytes)
+            display_name = filename or f"adjunto_{idx}"
+            safe_name = _unique_safe_name(display_name, f"adjunto_{idx}.bin")
+            risks = analyze_attachment_risks(display_name, ctype, part_bytes)
+            inspections, extra_risks = inspect_attachment_with_kali_tools(
+                display_name, ctype, part_bytes, risks
+            )
+            risks.extend(extra_risks)
             attachments.append(
                 AttachmentInfo(
-                    filename=filename or f"adjunto_{idx}",
+                    filename=display_name,
+                    safe_filename=safe_name,
                     content_type=ctype,
                     disposition=disposition or "inline",
                     content_id=content_id,
                     size_bytes=len(part_bytes),
                     sha256=p_sha256,
                     md5=p_md5,
+                    raw_bytes=part_bytes,
                     risks=risks,
+                    tool_inspections=inspections,
                 )
             )
         elif ctype == "text/plain":
@@ -582,17 +725,26 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
             text_parts.append(bytes_to_text(part_bytes, charset, errors, f"{ctype} #{idx}"))
         else:
             if filename or disposition == "inline":
-                risks = analyze_attachment_risks(filename or f"parte_{idx}", ctype, part_bytes)
+                display_name = filename or f"parte_{idx}"
+                safe_name = _unique_safe_name(display_name, f"parte_{idx}.bin")
+                risks = analyze_attachment_risks(display_name, ctype, part_bytes)
+                inspections, extra_risks = inspect_attachment_with_kali_tools(
+                    display_name, ctype, part_bytes, risks
+                )
+                risks.extend(extra_risks)
                 attachments.append(
                     AttachmentInfo(
-                        filename=filename or f"parte_{idx}",
+                        filename=display_name,
+                        safe_filename=safe_name,
                         content_type=ctype,
                         disposition=disposition or "other",
                         content_id=content_id,
                         size_bytes=len(part_bytes),
                         sha256=p_sha256,
                         md5=p_md5,
+                        raw_bytes=part_bytes,
                         risks=risks,
+                        tool_inspections=inspections,
                     )
                 )
 
@@ -611,10 +763,10 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
     seen_urls: set[str] = set()
 
     def _add_url(u: str) -> None:
-        cleaned_u = u.strip().rstrip(".,;\"'")
-        if cleaned_u and cleaned_u not in seen_urls:
-            seen_urls.add(cleaned_u)
-            all_urls.append(cleaned_u)
+        unescaped = html.unescape(u or "").strip().rstrip(".,;\"'")
+        if unescaped and unescaped not in seen_urls:
+            seen_urls.add(unescaped)
+            all_urls.append(unescaped)
 
     for link in html_analyzer.links:
         if link.href.lower().startswith(("http://", "https://")):
@@ -844,6 +996,12 @@ def analyze_eml_file(eml_path: Path) -> EmailAnalysis:
     )
 
 
+def render_raw_links_txt(analysis: EmailAnalysis) -> str:
+    if not analysis.urls:
+        return "# No se detectaron enlaces en el correo.\n"
+    return "\n".join(analysis.urls) + "\n"
+
+
 def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     lines: list[str] = []
     lines.append("=" * 78)
@@ -934,7 +1092,7 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
         lines.append("Dominios: Ninguno")
 
     if analysis.urls:
-        lines.append("URLs:")
+        lines.append("URLs (ver también enlaces_raw.txt con URLs originales):")
         for u in analysis.urls:
             lines.append(f"  - {defang_text_block(u, defang)}")
     else:
@@ -942,17 +1100,23 @@ def render_report_txt(analysis: EmailAnalysis, defang: bool = True) -> str:
     lines.append("")
 
     lines.append("-" * 78)
-    lines.append("6. ADJUNTOS")
+    lines.append("6. ADJUNTOS E INSPECCIÓN CON HERRAMIENTAS")
     lines.append("-" * 78)
     if analysis.attachments:
         for att in analysis.attachments:
-            lines.append(f"  - Nombre       : {att.filename}")
-            lines.append(f"    Tipo MIME    : {att.content_type} ({att.disposition})")
-            lines.append(f"    Tamaño       : {att.size_bytes} bytes")
-            lines.append(f"    SHA256       : {att.sha256}")
-            lines.append(f"    MD5          : {att.md5}")
+            lines.append(f"  - Nombre original: {att.filename}")
+            lines.append(f"    Guardado en    : adjuntos/{att.safe_filename}")
+            lines.append(f"    Tipo MIME      : {att.content_type} ({att.disposition})")
+            lines.append(f"    Tamaño         : {att.size_bytes} bytes")
+            lines.append(f"    SHA256         : {att.sha256}")
+            lines.append(f"    MD5            : {att.md5}")
             if att.risks:
-                lines.append(f"    Riesgos      : {'; '.join(att.risks)}")
+                lines.append(f"    Riesgos        : {'; '.join(att.risks)}")
+            for insp in att.tool_inspections:
+                status = "no instalada" if not insp.available else f"rc={insp.returncode}"
+                lines.append(f"    [{insp.tool} ({status})]:")
+                for out_line in insp.output.splitlines():
+                    lines.append(f"      {out_line}")
     else:
         lines.append("No se detectaron adjuntos.")
 
@@ -994,7 +1158,7 @@ def render_vista_html(analysis: EmailAnalysis, defang: bool = True) -> str:
             r_txt = html.escape("; ".join(att.risks) if att.risks else "Sin alertas")
             att_rows += (
                 "<tr>"
-                f"<td>{html.escape(att.filename)}</td>"
+                f"<td>{html.escape(att.filename)}<br><small><code>adjuntos/{html.escape(att.safe_filename)}</code></small></td>"
                 f"<td>{html.escape(att.content_type)}</td>"
                 f"<td>{att.size_bytes}</td>"
                 f"<td><code>{html.escape(att.sha256)}</code></td>"
@@ -1117,10 +1281,28 @@ def collect_eml_files(targets: list[str]) -> list[Path]:
     return files
 
 
+def _populate_bundle_tree(
+    base_dir: Path,
+    analysis: EmailAnalysis,
+    report_txt: str,
+    vista_html: str,
+    raw_links_txt: str,
+) -> None:
+    (base_dir / "reporte_analisis.txt").write_text(report_txt, encoding="utf-8")
+    (base_dir / "vista_correo.html").write_text(vista_html, encoding="utf-8")
+    (base_dir / "enlaces_raw.txt").write_text(raw_links_txt, encoding="utf-8")
+
+    adj_dir = base_dir / "adjuntos"
+    adj_dir.mkdir(parents=True, exist_ok=True)
+    for att in analysis.attachments:
+        (adj_dir / att.safe_filename).write_bytes(att.raw_bytes)
+
+
 def package_outputs(
     analysis: EmailAnalysis,
     report_txt: str,
     vista_html: str,
+    raw_links_txt: str,
     output_dir: Path,
     archive_format: str,
     no_archive: bool,
@@ -1130,30 +1312,36 @@ def package_outputs(
     sub_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="eml_triage_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        txt_file = tmp_path / "reporte_analisis.txt"
-        html_file = tmp_path / "vista_correo.html"
-
-        txt_file.write_text(report_txt, encoding="utf-8")
-        html_file.write_text(vista_html, encoding="utf-8")
+        bundle_root = Path(tmp_dir) / stem
+        bundle_root.mkdir(parents=True, exist_ok=True)
+        _populate_bundle_tree(bundle_root, analysis, report_txt, vista_html, raw_links_txt)
 
         if no_archive:
-            (sub_dir / "reporte_analisis.txt").write_text(report_txt, encoding="utf-8")
-            (sub_dir / "vista_correo.html").write_text(vista_html, encoding="utf-8")
+            _populate_bundle_tree(sub_dir, analysis, report_txt, vista_html, raw_links_txt)
             return sub_dir
 
         if archive_format == "zip":
             archive_path = sub_dir / f"{stem}.zip"
             with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.write(txt_file, arcname="reporte_analisis.txt")
-                zf.write(html_file, arcname="vista_correo.html")
+                for item in sorted(bundle_root.rglob("*")):
+                    if item.is_file():
+                        zf.write(item, arcname=str(item.relative_to(bundle_root)))
             return archive_path
 
         archive_path = sub_dir / f"{stem}.tar.gz"
         with tarfile.open(archive_path, "w:gz") as tf:
-            tf.add(txt_file, arcname="reporte_analisis.txt")
-            tf.add(html_file, arcname="vista_correo.html")
+            for item in sorted(bundle_root.rglob("*")):
+                if item.is_file():
+                    tf.add(item, arcname=str(item.relative_to(bundle_root)))
         return archive_path
+
+
+def _serialize_analysis_for_json(analysis: EmailAnalysis) -> dict[str, Any]:
+    payload = asdict(analysis)
+    payload.pop("sanitized_html_body", None)
+    for att in payload.get("attachments", []):
+        att.pop("raw_bytes", None)
+    return payload
 
 
 def format_iocs_payload(analysis: EmailAnalysis, defang: bool) -> dict[str, Any]:
@@ -1163,9 +1351,11 @@ def format_iocs_payload(analysis: EmailAnalysis, defang: bool) -> dict[str, Any]
         "ips": [defang_value(ip, defang) for ip in analysis.received_ips],
         "domains": [defang_value(d, defang) for d in analysis.domains],
         "urls": [defang_text_block(u, defang) for u in analysis.urls],
+        "raw_urls": list(analysis.urls),
         "attachments": [
             {
                 "filename": a.filename,
+                "saved_as": f"adjuntos/{a.safe_filename}",
                 "sha256": a.sha256,
                 "md5": a.md5,
                 "risks": a.risks,
@@ -1201,13 +1391,13 @@ def build_parser() -> argparse.ArgumentParser:
     intro_description = (
         "Herramienta CLI de análisis estático y triaje inicial seguro para archivos de correo (.eml).\n"
         "Extrae cabeceras, saltos Received, resultados SPF/DKIM/DMARC, IOCs, adjuntos y alertas HTML sin ejecutar código.\n"
-        "Genera reportes en texto plano y vistas HTML neutralizadas listos para inspección offline en entornos Linux."
+        "Genera reportes en texto plano, enlaces originales, adjuntos inspeccionados y vistas HTML offline en Linux."
     )
     options_epilog = (
         "Opciones principales:\n"
         "  -o, --output DIR       Directorio base de salida; cada muestra crea su subcarpeta (por defecto: ./output)\n"
         "  --format {tar.gz,zip}  Formato de compresión en modo triage (por defecto: tar.gz)\n"
-        "  --no-archive           Guarda reporte_analisis.txt y vista_correo.html sin comprimir\n"
+        "  --no-archive           Guarda reporte_analisis.txt, vista_correo.html, enlaces_raw.txt y adjuntos/ sin comprimir\n"
         "  --defang / --no-defang Activa o desactiva la neutralización de IOCs (activo por defecto)\n"
         "  --json                 Emite salida estructurada en JSON por stdout\n"
         "  -V, --version          Muestra la versión de la herramienta\n\n"
@@ -1238,7 +1428,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--no-archive",
         action="store_true",
-        help="No comprimir; deja reporte_analisis.txt y vista_correo.html en la subcarpeta",
+        help="No comprimir; deja reporte_analisis.txt, vista_correo.html, enlaces_raw.txt y adjuntos/ en la subcarpeta",
     )
     common.add_argument(
         "--defang",
@@ -1280,7 +1470,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=intro_description,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=options_epilog,
-        help="Análisis completo + empaquetado de reporte_analisis.txt y vista_correo.html",
+        help="Análisis completo + empaquetado de reporte, vista HTML, enlaces_raw.txt y adjuntos/",
     )
     subparsers.add_parser(
         "iocs",
@@ -1327,17 +1517,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "triage":
             report_txt = render_report_txt(analysis, defang=args.defang)
             vista_html = render_vista_html(analysis, defang=args.defang)
+            raw_links_txt = render_raw_links_txt(analysis)
             pkg_path = package_outputs(
                 analysis=analysis,
                 report_txt=report_txt,
                 vista_html=vista_html,
+                raw_links_txt=raw_links_txt,
                 output_dir=output_dir,
                 archive_format=args.format,
                 no_archive=args.no_archive,
             )
             if args.json:
-                payload = asdict(analysis)
-                payload.pop("sanitized_html_body", None)
+                payload = _serialize_analysis_for_json(analysis)
                 payload["package_path"] = str(pkg_path)
                 json_records.append(payload)
             else:
@@ -1351,9 +1542,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"=== IOCs: {eml_path} (SHA256: {analysis.eml_sha256}) ===")
                 print("IPs:", ", ".join(ioc_data["ips"]) or "Ninguna")
                 print("Dominios:", ", ".join(ioc_data["domains"]) or "Ninguno")
-                print("URLs:", ", ".join(ioc_data["urls"]) or "Ninguna")
+                print("URLs (raw):", ", ".join(ioc_data["raw_urls"]) or "Ninguna")
                 for a in ioc_data["attachments"]:
-                    print(f"Adjunto: {a['filename']} | SHA256={a['sha256']} | MD5={a['md5']}")
+                    print(
+                        f"Adjunto: {a['filename']} ({a['saved_as']}) | "
+                        f"SHA256={a['sha256']} | MD5={a['md5']}"
+                    )
                 print()
 
         elif args.command == "headers":
