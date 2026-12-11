@@ -6,7 +6,7 @@ estático y triaje inicial seguro de archivos de correo electrónico (.eml).
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 import argparse
 import base64
@@ -237,6 +237,14 @@ def sanitize_filename(filename: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _temp_probe_name(filename: str) -> str:
+    """Genera un nombre temporal seguro sin caracteres glob ([], ?, *) para herramientas CLI."""
+    ext = Path(filename or "").suffix.lower()
+    if not ext or not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
+        ext = ".bin"
+    return f"sample{ext}"
+
+
 def defang_value(value: str, enabled: bool = True) -> str:
     if not enabled or not value:
         return value
@@ -452,7 +460,7 @@ def inspect_attachment_with_kali_tools(
     ctype = (content_type or "").lower().split(";")[0].strip()
 
     with tempfile.TemporaryDirectory(prefix="eml_att_inspect_") as tmp_dir:
-        sample_path = Path(tmp_dir) / sanitize_filename(filename, "sample.bin")
+        sample_path = Path(tmp_dir) / _temp_probe_name(filename)
         sample_path.write_bytes(data)
 
         # 1. Identificación de tipo y metadatos general
@@ -486,7 +494,10 @@ def inspect_attachment_with_kali_tools(
             results.append(_run_cli_tool(["7z", "l", str(sample_path)]))
             olevba_res = _run_cli_tool(["olevba", str(sample_path)])
             results.append(olevba_res)
-            if olevba_res.available and re.search(r"(?i)\b(autoopen|document_open|shell|powershell|wscript|createobject)\b", olevba_res.output):
+            if olevba_res.available and re.search(
+                r"(?i)\b(autoopen|document_open|shell|powershell|wscript|createobject)\b",
+                olevba_res.output,
+            ):
                 extra_risks.append("olevba detectó indicadores de macros o ejecución en documento")
 
         # 4. Binarios, scripts o archivos con riesgos detectados
